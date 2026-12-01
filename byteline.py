@@ -42,6 +42,35 @@
 
     run_client(ClientConfig(token="tc...", virtual_ip="10.0.0.2", console=False))
 
+Групповой чат (больше двух устройств)::
+
+    # сервер — хаб: держит состав группы и повторяет сообщения участников
+    byteline server --virtual-ip 10.0.0.1
+
+    # каждый клиент получает свой адрес и свой TUN-адаптер
+    byteline client <token> --virtual-ip 10.0.0.2 --adapter pytap3-c2 --name Костя
+    byteline client <token> --virtual-ip 10.0.0.3 --adapter pytap3-c3 --name Маша
+    byteline client <token> --virtual-ip 10.0.0.4 --adapter pytap3-c4 --name Петя
+
+    # собеседников можно задать явно, а можно оставить только сервер:
+    # остальные узлы найдутся сами через join/roster
+    byteline client <token> --virtual-ip 10.0.0.3 --chat-peer 10.0.0.2
+
+Из Python::
+
+    from byteline import ChatConfig, start_chat
+
+    chat = start_chat(ChatConfig(
+        peer_ip="10.0.0.1",
+        peers=["10.0.0.2", "10.0.0.4"],   # дополнительные адреса
+        group=True,                        # служебные кадры join/roster
+        local_ip="10.0.0.3",
+        local_name="Маша",
+    ))
+    chat.send("привет всем")               # уходит всем собеседникам
+    chat.send_to("10.0.0.2", "только тебе")
+    print(chat.peer_ips(), chat.members())
+
 Остановка из другого потока::
 
     from byteline import stop_event
@@ -68,7 +97,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO, Callable, Iterator
 
@@ -91,6 +120,8 @@ DEFAULT_SERVER_IP = "10.0.0.1"
 DEFAULT_CLIENT_IP = "10.0.0.2"
 DEFAULT_TOKEN_FILE = "token.txt"
 DEFAULT_KEY_NAME = "byteline"
+DEFAULT_MAX_PEERS = 16
+DEFAULT_KEEPALIVE = 20.0
 
 
 # ---------------------------------------------------------------------------
@@ -172,6 +203,16 @@ class TunnelConfig:
     peer_ip: str = DEFAULT_CLIENT_IP
     token_file: str | Path = DEFAULT_TOKEN_FILE
 
+    # Групповой чат: дополнительные адреса собеседников в туннеле.
+    # peer_ip остаётся первым (основным) собеседником — так совместимо со
+    # старым кодом, где адрес был один.
+    chat_peers: list[str] = field(default_factory=list)
+    group: bool = True
+    relay: bool | None = None
+    node_name: str = ""
+    max_peers: int = DEFAULT_MAX_PEERS
+    keepalive: float = DEFAULT_KEEPALIVE
+
     # Проверка занятости IP
     check_ip: bool = True
     ping_timeout: float = 1.0
@@ -185,6 +226,15 @@ class TunnelConfig:
 
     # Читать сообщения из stdin и отправлять их собеседнику
     console: bool = True
+
+    def peer_list(self) -> list[str]:
+        """Все адреса собеседников без повторов (peer_ip идёт первым)."""
+        wanted: list[str] = []
+        for ip in [self.peer_ip, *self.chat_peers]:
+            ip = (ip or "").strip()
+            if ip and ip not in wanted:
+                wanted.append(ip)
+        return wanted
 
     def validate(self) -> None:
         """Проверяет параметры и выбрасывает :class:`ConfigError`."""
@@ -205,6 +255,25 @@ class TunnelConfig:
             raise ConfigError("serve_port должен быть в диапазоне 1..65535.")
         if not 0 < self.chat_port <= 65535:
             raise ConfigError("chat_port должен быть в диапазоне 1..65535.")
+        if self.max_peers < 1:
+            raise ConfigError("max_peers должен быть не меньше 1.")
+
+        peers = self.peer_list()
+        try:
+            ipaddress.ip_address(self.virtual_ip)
+            for ip in peers:
+                ipaddress.ip_address(ip)
+        except ValueError as exc:
+            raise ConfigError(f"Некорректный IP-адрес в конфигурации: {exc}") from exc
+        if self.virtual_ip in peers:
+            raise ConfigError(
+                f"virtual_ip {self.virtual_ip} совпадает с адресом собеседника — "
+                "каждому устройству нужен свой адрес в подсети туннеля."
+            )
+        if len(peers) > self.max_peers:
+            raise ConfigError(
+                f"Собеседников {len(peers)}, а max_peers={self.max_peers}."
+            )
 
 
 @dataclass
@@ -239,13 +308,23 @@ class ClientConfig(TunnelConfig):
 
 @dataclass
 class ChatMessage:
-    """Входящее сообщение чата."""
+    """Входящее сообщение чата.
+
+    ``sender`` — то, что показывать пользователю: имя узла из группы, если
+    оно известно, иначе IP-адрес. ``sender_ip`` — адрес, с которого реально
+    пришёл дейтаграм, ``origin_ip`` — адрес автора сообщения (при реплее через
+    хаб они различаются).
+    """
 
     text: str
     sender: str
     message_id: str = ""
     timestamp: float = 0.0
     peer_label: str = ""
+    sender_ip: str = ""
+    sender_name: str = ""
+    origin_ip: str = ""
+    via_relay: bool = False
 
     def __str__(self) -> str:
         return f"<{self.sender}> {self.text}"
@@ -258,10 +337,16 @@ class ChatConfig:
     ``on_message`` вызывается из фонового потока на каждое входящее
     сообщение. ``queue_messages`` складывает их в очередь, которую можно
     читать через :meth:`ReliableChat.receive` или :meth:`ReliableChat.messages`.
+
+    Групповой режим (``group=True``): сообщение уходит всем из ``peers``,
+    узлы сообщают о себе кадрами ``join``/``leave``, а хаб (``is_hub=True``)
+    рассылает состав группы (``roster``) и повторяет сообщения одних
+    участников другим. Так клиентам не нужно знать адреса друг друга.
     """
 
     chat_port: int = DEFAULT_CHAT_PORT
     peer_ip: str = DEFAULT_CLIENT_IP
+    peers: list[str] = field(default_factory=list)
     peer_label: str = "Собеседник"
     reliable: bool = True
     ack_timeout: float = 1.5
@@ -271,6 +356,25 @@ class ChatConfig:
     console: bool = False
     on_message: Callable[["ChatMessage"], None] | None = None
     queue_messages: bool = True
+
+    # Группа
+    group: bool = True
+    is_hub: bool = False
+    relay: bool | None = None
+    local_ip: str = ""
+    local_name: str = ""
+    max_peers: int = DEFAULT_MAX_PEERS
+    keepalive: float = DEFAULT_KEEPALIVE
+    on_peer_event: Callable[[str, str, str], None] | None = None
+
+    def peer_list(self) -> list[str]:
+        """Адреса собеседников без повторов, без собственного адреса."""
+        wanted: list[str] = []
+        for ip in [self.peer_ip, *self.peers]:
+            ip = (ip or "").strip()
+            if ip and ip != self.local_ip and ip not in wanted:
+                wanted.append(ip)
+        return wanted
 
 
 # ---------------------------------------------------------------------------
@@ -493,8 +597,18 @@ def read_exact(stream: BinaryIO, size: int) -> bytes | None:
     return b"".join(chunks)
 
 
-def pipe_to_tap(reader: BinaryIO, tap: TapDevice, mtu: int = DEFAULT_MTU) -> None:
-    """Переносит пакеты из потока (tailcat) в TUN-адаптер."""
+def pipe_to_tap(
+    reader: BinaryIO,
+    tap: TapDevice,
+    mtu: int = DEFAULT_MTU,
+    router: TunRouter | None = None,
+    writer: BinaryIO | None = None,
+) -> None:
+    """Переносит пакеты из потока (tailcat) в TUN-адаптер.
+
+    Если передан ``router`` с ``writer``, адрес отправителя каждого кадра
+    запоминается — так маршрутизатор понимает, кому отвечать на пакет.
+    """
     while not stop_event.is_set():
         try:
             header = read_exact(reader, 2)
@@ -507,12 +621,16 @@ def pipe_to_tap(reader: BinaryIO, tap: TapDevice, mtu: int = DEFAULT_MTU) -> Non
                 log("Туннель->TUN", "Кадр оборван.")
                 break
             tap.write(data)
+            if router is not None and writer is not None:
+                router.learn(data, writer)
         except (BrokenPipeError, OSError) as exc:
             log("Туннель->TUN", f"Канал закрыт: {type(exc).__name__}: {exc}")
             break
         except Exception as exc:  # noqa: BLE001 - поток не должен падать молча
             log("Туннель->TUN", f"{type(exc).__name__}: {exc}")
             break
+    if router is not None and writer is not None:
+        router.remove(writer)
 
 
 def tap_to_pipe(tap: TapDevice, writer: BinaryIO, mtu: int = DEFAULT_MTU) -> None:
@@ -541,6 +659,111 @@ def stderr_reader(stream: BinaryIO) -> None:
             log("tailcat(stderr)", line.decode(errors="replace").rstrip())
     except Exception:  # noqa: BLE001
         pass
+
+
+# ---------------------------------------------------------------------------
+# Маршрутизация TUN между несколькими tailcat-подключениями
+# ---------------------------------------------------------------------------
+
+
+def _dst_ip(frame: bytes) -> str | None:
+    """IPv4-адрес получателя из пакета или None, если это не IPv4."""
+    if len(frame) < 20 or (frame[0] >> 4) != 4:
+        return None
+    try:
+        return str(ipaddress.IPv4Address(frame[16:20]))
+    except ipaddress.AddressValueError:
+        return None
+
+
+def _src_ip(frame: bytes) -> str | None:
+    """IPv4-адрес отправителя из пакета или None, если это не IPv4."""
+    if len(frame) < 20 or (frame[0] >> 4) != 4:
+        return None
+    try:
+        return str(ipaddress.IPv4Address(frame[12:16]))
+    except ipaddress.AddressValueError:
+        return None
+
+
+class TunRouter:
+    """Раздаёт пакеты из TUN по подключениям tailcat по адресу получателя.
+
+    Сервер держит одно подключение на клиента, а клиенты подсети известны
+    из их tailcat-адресов (``tc-...`` IP = виртуальный IP клиента). Кадры,
+    чей адресат неизвестен, уходят во все подключения (fan-out) — как при
+    широковещании в подсети туннеля.
+    """
+
+    def __init__(self, tap: TapDevice, mtu: int = DEFAULT_MTU) -> None:
+        self.tap = tap
+        self.mtu = mtu
+        self.lock = threading.Lock()
+        self.by_ip: dict[str, BinaryIO] = {}
+        self.all: list[BinaryIO] = []
+
+    def add(self, writer: BinaryIO, peer_ip: str = "") -> None:
+        """Регистрирует исходящий поток подключения (и его адрес, если известен)."""
+        with self.lock:
+            self.all.append(writer)
+            if peer_ip:
+                self.by_ip[peer_ip] = writer
+
+    def remove(self, writer: BinaryIO) -> None:
+        with self.lock:
+            if writer in self.all:
+                self.all.remove(writer)
+            self.by_ip = {
+                ip: w for ip, w in self.by_ip.items() if w is not writer
+            }
+
+    def learn(self, frame: bytes, writer: BinaryIO) -> None:
+        """Запоминает, из какого подключения пришёл пакет с данным адресом."""
+        src = _src_ip(frame)
+        if not src:
+            return
+        with self.lock:
+            if self.by_ip.get(src) is not writer and writer in self.all:
+                self.by_ip[src] = writer
+
+    @property
+    def count(self) -> int:
+        with self.lock:
+            return len(self.all)
+
+    def send_frame(self, frame: bytes) -> None:
+        """Отправляет кадр подключению адресата, а при неизвестном адресе — всем."""
+        dst = _dst_ip(frame)
+        targets: list[BinaryIO] = []
+        with self.lock:
+            if dst is not None and dst in self.by_ip:
+                target = self.by_ip[dst]
+                if target in self.all:
+                    targets = [target]
+            if not targets:
+                targets = list(self.all)
+        for writer in targets:
+            try:
+                writer.write(struct.pack(">H", len(frame)) + frame)
+                writer.flush()
+            except (BrokenPipeError, OSError, ValueError) as exc:
+                log("TUN->Туннель", f"Канал закрыт: {type(exc).__name__}: {exc}")
+                self.remove(writer)
+
+
+def tap_to_peers(router: TunRouter) -> None:
+    """Читает кадры из TUN и раздаёт их через маршрутизатор."""
+    while not stop_event.is_set():
+        try:
+            frame = router.tap.read()
+        except (OSError, ValueError) as exc:
+            log("TUN->Туннель", f"{type(exc).__name__}: {exc}")
+            break
+        if not frame:
+            continue
+        if len(frame) > router.mtu:
+            continue
+        router.send_frame(frame)
 
 
 def create_tap(
@@ -598,11 +821,25 @@ def create_tap(
 
 
 class ReliableChat:
-    """UDP-чат с подтверждением доставки и повторной отправкой.
+    """UDP-чат с подтверждением доставки, повторами и группой собеседников.
 
-    Каждое сообщение получает уникальный id. Получатель отвечает ACK с этим id.
-    Если ACK не пришёл за ``ack_timeout`` секунд, сообщение отправляется
-    повторно, всего не больше ``ack_retries`` попыток.
+    Каждое отправленное сообщение получает свой транспортный ``id`` на
+    каждого адресата, получатель отвечает ACK с этим id. Если ACK не пришёл
+    за ``ack_timeout`` секунд, кадр отправляется повторно, всего не больше
+    ``ack_retries`` попыток.
+
+    Групповой режим (``group=True``) добавляет три вещи:
+
+    * узел знает несколько собеседников (``peers``) и шлёт сообщение всем;
+    * узлы обмениваются кадрами ``join``/``leave``, а хаб (``is_hub=True``)
+      рассылает состав группы кадром ``roster`` — клиентам не нужно знать
+      адреса друг друга;
+    * хаб повторяет сообщение, пришедшее от одного участника, остальным
+      (``relay``), поэтому чат работает, даже если клиенты не видят друг
+      друга напрямую.
+
+    У сообщения есть общий для всех адресатов ``mid`` — по нему отбрасываются
+    дубликаты, когда оно приходит и напрямую, и через хаб.
     """
 
     def __init__(
@@ -617,21 +854,143 @@ class ReliableChat:
         max_message: int = 900,
         on_message: Callable[[ChatMessage], None] | None = None,
         queue_messages: bool = True,
+        peers: list[str] | None = None,
+        local_ip: str = "",
+        local_name: str = "",
+        group: bool = False,
+        is_hub: bool = False,
+        relay: bool | None = None,
+        max_peers: int = DEFAULT_MAX_PEERS,
+        keepalive: float = DEFAULT_KEEPALIVE,
+        on_peer_event: Callable[[str, str, str], None] | None = None,
     ) -> None:
         self.sock = sock
-        self.peer = (peer_ip, chat_port)
+        self.chat_port = chat_port
         self.peer_label = peer_label
         self.reliable = reliable
         self.ack_timeout = ack_timeout
         self.ack_retries = ack_retries
         self.max_message = max_message
         self.on_message = on_message
+        self.on_peer_event = on_peer_event
         self.queue_messages = queue_messages
+        self.local_ip = (local_ip or "").strip()
+        self.local_name = (local_name or "").strip() or self.local_ip
+        self.group = group
+        self.is_hub = is_hub
+        self.relay = bool(group and (is_hub if relay is None else relay))
+        self.max_peers = max(1, max_peers)
+        self.keepalive = keepalive
         self.inbox: queue.Queue[ChatMessage] = queue.Queue()
         self.pending: dict[str, dict] = {}
-        self.seen: deque[str] = deque(maxlen=4096)
+        self.seen: deque[str] = deque(maxlen=8192)  # транспортные id
+        self.mids: deque[str] = deque(maxlen=8192)  # id сообщений (дедуп)
+        self.peers: list[str] = []
+        self.peer_names: dict[str, str] = {}
+        self.members: dict[str, str] = {}
         self.lock = threading.Lock()
         self.running = True
+        self._static: set[str] = set()
+        self._labels: dict[str, str] = {}
+        for ip in [peer_ip, *(peers or [])]:
+            ip = (ip or "").strip()
+            if not ip:
+                continue
+            self._static.add(ip)
+            self._labels.setdefault(ip, peer_label)
+            self._add_peer(ip, notify=False)
+
+    # -- состав группы ------------------------------------------------------
+
+    def peer_ips(self) -> list[str]:
+        """Текущий список собеседников (без повторов)."""
+        with self.lock:
+            return list(self.peers)
+
+    def members(self) -> dict[str, str]:
+        """Состав группы: IP -> имя (то, что знает этот узел)."""
+        with self.lock:
+            roster = {
+                ip: self.peer_names.get(ip) or self.members.get(ip) or ip
+                for ip in self.peers
+            }
+        roster[self.local_ip or "local"] = self.local_name
+        return roster
+
+    def add_peer(self, ip: str, name: str = "") -> bool:
+        """Добавляет собеседника. True — если он появился впервые."""
+        return self._add_peer(ip, name, notify=True)
+
+    def _add_peer(self, ip: str, name: str = "", notify: bool = True) -> bool:
+        ip = (ip or "").strip()
+        if not ip or ip == self.local_ip:
+            return False
+        added = full = False
+        with self.lock:
+            if ip in self.peers:
+                if name:
+                    self.peer_names[ip] = name
+                    self.members[ip] = name
+            elif len(self.peers) >= self.max_peers:
+                full = True
+            else:
+                self.peers.append(ip)
+                if name:
+                    self.peer_names[ip] = name
+                    self.members[ip] = name
+                added = True
+        if full:
+            log("Чат", f"Собеседников уже {self.max_peers} — {ip} не добавлен.")
+            return False
+        if added and notify:
+            log("Чат", f"[+] {name or ip} в группе (участников: {len(self.peer_ips())})")
+            self._peer_event("join", ip, name)
+        return added
+
+    def remove_peer(self, ip: str, notify: bool = True) -> bool:
+        """Убирает собеседника из группы."""
+        ip = (ip or "").strip()
+        with self.lock:
+            if ip not in self.peers:
+                return False
+            self.peers.remove(ip)
+            self.peer_names.pop(ip, None)
+            self.members.pop(ip, None)
+        if notify:
+            log("Чат", f"[-] {ip} покинул группу (участников: {len(self.peer_ips())})")
+            self._peer_event("leave", ip)
+        return True
+
+    def set_peers(self, ips: list[str]) -> None:
+        """Заменяет динамический состав группы (пришёл ``roster`` от хаба)."""
+        wanted = {
+            ip for ip in ((i or "").strip() for i in ips) if ip and ip != self.local_ip
+        }
+        with self.lock:
+            current = set(self.peers)
+            keep = set(self._static)
+        for ip in sorted(current - wanted - keep):
+            self.remove_peer(ip)
+        for ip in sorted(wanted - current):
+            self.add_peer(ip)
+
+    def _peer_event(self, kind: str, ip: str, name: str = "") -> None:
+        if self.on_peer_event is None:
+            return
+        try:
+            self.on_peer_event(kind, ip, name or self._label(ip))
+        except Exception as exc:  # noqa: BLE001 - сбой обработчика не ломает чат
+            log("Чат", f"Ошибка в on_peer_event: {type(exc).__name__}: {exc}")
+
+    def _label(self, ip: str) -> str:
+        with self.lock:
+            name = self.peer_names.get(ip)
+            if name:
+                return name
+            return self._labels.get(ip, ip)
+
+    def _addr(self, ip: str) -> tuple[str, int]:
+        return (ip, self.chat_port)
 
     # -- публичный интерфейс ------------------------------------------------
 
@@ -647,9 +1006,19 @@ class ReliableChat:
         threading.Thread(target=self._retry_loop, daemon=True).start()
         if console:
             threading.Thread(target=self._input_loop, daemon=True).start()
+        if self.group:
+            threading.Thread(target=self._group_loop, daemon=True).start()
 
     def close(self) -> None:
-        """Останавливает чат и закрывает сокет."""
+        """Сообщает группе о выходе и закрывает сокет."""
+        if self.running and self.group:
+            try:
+                self._send_control(
+                    {"t": "leave", "ip": self.local_ip, "name": self.local_name},
+                    self.peer_ips(),
+                )
+            except Exception:  # noqa: BLE001 - при закрытии сбои не важны
+                pass
         self.running = False
         try:
             self.sock.close()
@@ -661,25 +1030,27 @@ class ReliableChat:
         return self.send_message(text)
 
     def send_message(self, text: str) -> bool:
-        """Отправляет сообщение. False — если текст слишком длинный или не ушёл."""
-        prepared = self._prepare(text)
-        if prepared is None:
+        """Отправляет сообщение всем собеседникам группы."""
+        _, sent = self._send_text(text, self.peer_ips())
+        return sent
+
+    def send_to(self, ip: str, text: str) -> bool:
+        """Отправляет сообщение одному собеседнику."""
+        ip = (ip or "").strip()
+        if not ip:
             return False
-        msg_id, payload = prepared
-        return self._deliver(msg_id, payload, text)
+        _, sent = self._send_text(text, [ip])
+        return sent
 
     def send_and_wait(self, text: str, timeout: float | None = None) -> bool:
         """Отправляет сообщение и ждёт подтверждения доставки (ACK).
 
-        Возвращает True, если собеседник подтвердил получение.
+        Возвращает True, если все собеседники подтвердили получение.
         В режиме ``reliable=False`` подтверждений нет — вернётся True,
         если сообщение удалось отправить.
         """
-        prepared = self._prepare(text)
-        if prepared is None:
-            return False
-        msg_id, payload = prepared
-        if not self._deliver(msg_id, payload, text):
+        ids, sent = self._send_text(text, self.peer_ips())
+        if not sent:
             return False
         if not self.reliable:
             return True
@@ -687,7 +1058,7 @@ class ReliableChat:
         deadline = None if timeout is None else time.time() + timeout
         while True:
             with self.lock:
-                if msg_id not in self.pending:
+                if all(msg_id not in self.pending for msg_id in ids):
                     return True
             if deadline is not None and time.time() >= deadline:
                 return False
@@ -721,10 +1092,18 @@ class ReliableChat:
                 return False
             time.sleep(0.05)
 
-    # -- внутреннее ---------------------------------------------------------
+    # -- отправка -----------------------------------------------------------
 
-    def _prepare(self, text: str) -> tuple[str, bytes] | None:
-        """Готовит сообщение к отправке. None — если текст слишком длинный."""
+    def _send_text(
+        self,
+        text: str,
+        targets: list[str],
+        mid: str | None = None,
+        origin_ip: str = "",
+        origin_name: str = "",
+        relayed: bool = False,
+    ) -> tuple[list[str], bool]:
+        """Шлёт текст всем ``targets``. Возвращает (id ожидающих ACK, отправлено)."""
         encoded_len = len(text.encode("utf-8"))
         if encoded_len > self.max_message:
             log(
@@ -732,62 +1111,117 @@ class ReliableChat:
                 f"Слишком длинное сообщение: {encoded_len} байт, "
                 f"максимум {self.max_message}.",
             )
-            return None
+            return [], False
+        if not targets:
+            log("Чат", "Нет собеседников — сообщение не отправлено.")
+            return [], False
 
-        if self.reliable:
-            msg_id = uuid.uuid4().hex[:16]
-            payload = json.dumps(
-                {"t": "msg", "id": msg_id, "text": text}, ensure_ascii=False
-            ).encode("utf-8")
+        mid = mid or uuid.uuid4().hex[:16]
+        origin_ip = origin_ip or self.local_ip
+        origin_name = origin_name or self.local_name
+        ids: list[str] = []
+        sent = False
+        for ip in targets:
+            addr = self._addr(ip)
+            if self.reliable:
+                msg_id = uuid.uuid4().hex[:16]
+                frame = {
+                    "t": "msg",
+                    "id": msg_id,
+                    "mid": mid,
+                    "text": text,
+                    "ip": origin_ip,
+                    "name": origin_name,
+                }
+                if self._send_frame(frame, addr, "msg", text, relayed=relayed):
+                    ids.append(msg_id)
+                    sent = True
+            else:
+                try:
+                    self._send_raw(text.encode("utf-8"), addr)
+                except OSError as exc:
+                    log("Чат", f"Не отправлено на {ip}: {exc}")
+                    continue
+                log(f"Чат->{self._label(ip)}", text)
+                sent = True
+        return ids, sent
+
+    def _send_frame(
+        self,
+        frame: dict,
+        addr: tuple[str, int],
+        kind: str,
+        shown: str = "",
+        relayed: bool = False,
+    ) -> str | None:
+        """Кодирует кадр, при необходимости ждёт ACK и отправляет его."""
+        msg_id = frame.get("id")
+        payload = json.dumps(frame, ensure_ascii=False).encode("utf-8")
+        if msg_id:
             with self.lock:
                 self.pending[msg_id] = {
                     "payload": payload,
+                    "addr": addr,
+                    "kind": kind,
                     "attempt": 1,
                     "next": time.time() + self.ack_timeout,
                 }
-        else:
-            msg_id = ""
-            payload = text.encode("utf-8")
-        return msg_id, payload
-
-    def _deliver(self, msg_id: str, payload: bytes, text: str) -> bool:
-        """Отправляет подготовленное сообщение по сети."""
         try:
-            self._send_raw(payload)
+            self._send_raw(payload, addr)
         except OSError as exc:
-            log("Чат", f"Не отправлено: {exc}")
-            if self.reliable:
+            log("Чат", f"Не отправлено на {addr[0]}: {exc}")
+            if msg_id:
                 with self.lock:
                     self.pending.pop(msg_id, None)
-            return False
-        log(f"Чат->{self.peer_label}", text)
-        return True
+            return None
+        if kind == "msg":
+            prefix = "[реплей] " if relayed else ""
+            log(f"Чат->{self._label(addr[0])}", prefix + shown)
+        return msg_id
 
-    def wait_pending(self, timeout: float | None = None) -> bool:
-        """Ждёт подтверждения всех отправленных сообщений.
+    def _send_control(self, frame: dict, targets: list[str]) -> None:
+        """Шлёт служебный кадр (join/leave/roster) каждому адресату отдельно."""
+        for ip in targets:
+            out = dict(frame)
+            if self.reliable:
+                out["id"] = uuid.uuid4().hex[:16]
+            self._send_frame(out, self._addr(ip), str(frame.get("t", "")))
 
-        Возвращает True, если очередь опустела, False — по таймауту.
-        """
-        deadline = None if timeout is None else time.time() + timeout
-        while True:
-            with self.lock:
-                if not self.pending:
-                    return True
-            if deadline is not None and time.time() >= deadline:
-                return False
-            time.sleep(0.05)
+    def _announce(self) -> None:
+        """Сообщает известным собеседникам, что узел на связи."""
+        self._send_control(
+            {"t": "join", "ip": self.local_ip, "name": self.local_name},
+            self.peer_ips(),
+        )
+
+    def broadcast_roster(self) -> None:
+        """Хаб рассылает всем актуальный состав группы."""
+        if not (self.group and self.is_hub):
+            return
+        with self.lock:
+            names = {
+                ip: self.peer_names.get(ip) or self.members.get(ip) or ip
+                for ip in self.peers
+            }
+        names[self.local_ip] = self.local_name or self.local_ip
+        payload = {
+            "t": "roster",
+            "members": [{"ip": ip, "name": name} for ip, name in names.items()],
+        }
+        self._send_control(payload, self.peer_ips())
 
     # -- внутреннее ---------------------------------------------------------
 
     def _send_raw(self, payload: bytes, addr=None) -> None:
-        self.sock.sendto(payload, addr or self.peer)
+        if addr is None:
+            peers = self.peer_ips()
+            if not peers:
+                raise OSError("нет собеседников")
+            addr = self._addr(peers[0])
+        self.sock.sendto(payload, addr)
 
     def _input_loop(self) -> None:
-        log(
-            "Чат",
-            f"Введите сообщение для {self.peer_label.lower()}а и нажмите Enter "
-            "(Ctrl+C — выход).",
-        )
+        log("Чат", "Введите сообщение и нажмите Enter (Ctrl+C — выход).")
         while self.running and not stop_event.is_set():
             try:
                 line = input().strip()
@@ -797,32 +1231,52 @@ class ReliableChat:
                 continue
             self.send_message(line)
 
+    def _group_loop(self) -> None:
+        """Периодически представляется, чтобы состав группы не терялся."""
+        self._announce()
+        if self.keepalive <= 0:
+            return
+        while self.running and not stop_event.is_set():
+            deadline = time.time() + self.keepalive
+            while time.time() < deadline:
+                if not self.running or stop_event.is_set():
+                    return
+                time.sleep(0.5)
+            self._announce()
+
     def _retry_loop(self) -> None:
         while self.running and not stop_event.is_set():
             time.sleep(0.2)
             now = time.time()
-            expired = []
+            expired: list[tuple[str, dict]] = []
             with self.lock:
                 for msg_id, item in list(self.pending.items()):
                     if item["next"] > now:
                         continue
                     if item["attempt"] >= self.ack_retries:
-                        expired.append(msg_id)
+                        expired.append((msg_id, item))
                         continue
                     item["attempt"] += 1
                     item["next"] = now + self.ack_timeout
                     try:
-                        self._send_raw(item["payload"])
-                        log("Чат", f"Повторная отправка #{item['attempt']} (id {msg_id})")
+                        self.sock.sendto(item["payload"], item["addr"])
+                        if item.get("kind") == "msg":
+                            log(
+                                "Чат",
+                                f"Повтор #{item['attempt']} на {item['addr'][0]} "
+                                f"(id {msg_id})",
+                            )
                     except OSError as exc:
                         log("Чат", f"Повтор не удался: {exc}")
-                for msg_id in expired:
+                for msg_id, _ in expired:
                     self.pending.pop(msg_id, None)
-            for msg_id in expired:
+            for msg_id, item in expired:
+                if item.get("kind") != "msg":
+                    continue
                 log(
                     "Чат",
-                    f"Сообщение не доставлено после {self.ack_retries} попыток "
-                    f"(id {msg_id}).",
+                    f"Не доставлено на {item['addr'][0]} после "
+                    f"{self.ack_retries} попыток (id {msg_id}).",
                 )
 
     def _receive_loop(self) -> None:
@@ -836,63 +1290,173 @@ class ReliableChat:
             self._handle(data, addr)
 
     def _handle(self, data: bytes, addr) -> None:
-        msg_id = None
-        is_ack = False
-        text = None
         try:
             obj = json.loads(data.decode("utf-8"))
-            if isinstance(obj, dict) and "t" in obj:
-                msg_id = obj.get("id")
-                if obj["t"] == "ack":
-                    is_ack = True
-                elif obj["t"] == "msg":
-                    text = str(obj.get("text", ""))
-                else:
-                    return
-            else:
-                text = data.decode("utf-8", errors="replace")
         except (UnicodeDecodeError, json.JSONDecodeError):
+            obj = None
+
+        if not isinstance(obj, dict) or "t" not in obj:
+            # Совместимость: «сырой» текст без обёртки считаем сообщением.
             text = data.decode("utf-8", errors="replace")
-
-        if is_ack:
-            with self.lock:
-                item = self.pending.pop(msg_id, None)
-            if item:
-                log("Чат", f"Доставлено (id {msg_id}, попыток {item['attempt']}).")
+            self._on_text({"text": text}, addr)
             return
 
-        if text is None:
+        kind = obj.get("t")
+        if kind == "ack":
+            self._on_ack(obj)
+        elif kind == "msg":
+            self._on_text(obj, addr)
+        elif kind == "join":
+            self._on_join(obj, addr)
+        elif kind == "leave":
+            self._on_leave(obj, addr)
+        elif kind == "roster":
+            self._on_roster(obj, addr)
+
+    def _on_ack(self, obj: dict) -> None:
+        msg_id = obj.get("id")
+        if not msg_id:
             return
+        with self.lock:
+            item = self.pending.pop(msg_id, None)
+        if item and item.get("kind") == "msg":
+            log(
+                "Чат",
+                f"Доставлено на {item['addr'][0]} (id {msg_id}, "
+                f"попыток {item['attempt']}).",
+            )
+
+    def _on_text(self, obj: dict, addr) -> None:
+        msg_id = obj.get("id")
+        text = str(obj.get("text", ""))
+        origin_ip = str(obj.get("ip") or addr[0])
+        origin_name = str(obj.get("name") or "")
+        mid = str(obj.get("mid") or msg_id or "")
 
         if msg_id:
             with self.lock:
                 duplicate = msg_id in self.seen
                 if not duplicate:
                     self.seen.append(msg_id)
-            if duplicate:
-                # Повтор: наш прошлый ACK, видимо, потерялся — подтверждаем снова.
-                self._send_ack(msg_id, addr)
-                return
+            # Подтверждаем всегда: прошлый ACK мог потеряться в пути.
             self._send_ack(msg_id, addr)
+            if duplicate:
+                return
+
+        if mid:
+            with self.lock:
+                if mid in self.mids:
+                    return
+                self.mids.append(mid)
+
+        # Хаб запоминает отправителя, чтобы потом слать ему ответы группы.
+        if self.group and self.is_hub and addr[0] != self.local_ip:
+            self._add_peer(addr[0], origin_name if addr[0] == origin_ip else "")
 
         message = ChatMessage(
             text=text,
-            sender=addr[0],
-            message_id=msg_id or "",
+            sender=origin_name or origin_ip,
+            message_id=mid,
             timestamp=time.time(),
-            peer_label=self.peer_label,
+            peer_label=self._label(origin_ip),
+            sender_ip=addr[0],
+            sender_name=origin_name,
+            origin_ip=origin_ip,
+            via_relay=addr[0] != origin_ip,
         )
+        self._dispatch(message)
 
+        if self.relay and origin_ip != self.local_ip:
+            self._relay(
+                text, mid, origin_ip, origin_name, skip={addr[0], origin_ip}
+            )
+
+    def _on_join(self, obj: dict, addr) -> None:
+        msg_id = obj.get("id")
+        ip = str(obj.get("ip") or addr[0])
+        name = str(obj.get("name") or "")
+        if msg_id:
+            with self.lock:
+                duplicate = msg_id in self.seen
+                if not duplicate:
+                    self.seen.append(msg_id)
+            self._send_ack(msg_id, addr)
+            if duplicate:
+                return
+        if ip == self.local_ip:
+            return
+        self._add_peer(ip, name)
+        if self.group and self.is_hub:
+            self.broadcast_roster()
+
+    def _on_leave(self, obj: dict, addr) -> None:
+        msg_id = obj.get("id")
+        ip = str(obj.get("ip") or addr[0])
+        if msg_id:
+            self._send_ack(msg_id, addr)
+        if ip == self.local_ip:
+            return
+        if self.remove_peer(ip) and self.group and self.is_hub:
+            self.broadcast_roster()
+
+    def _on_roster(self, obj: dict, addr) -> None:
+        # Ровер присылает только хаб; сам хаб его не применяет.
+        if self.is_hub:
+            return
+        msg_id = obj.get("id")
+        if msg_id:
+            self._send_ack(msg_id, addr)
+        raw = obj.get("members")
+        ips: list[str] = []
+        names: dict[str, str] = {}
+        if isinstance(raw, list):
+            for item in raw:
+                if isinstance(item, dict):
+                    ip = str(item.get("ip") or "")
+                    name = str(item.get("name") or "")
+                else:
+                    ip, name = str(item), ""
+                ip = ip.strip()
+                if not ip or ip == self.local_ip:
+                    continue
+                ips.append(ip)
+                if name:
+                    names[ip] = name
+        for ip in ips:
+            self._add_peer(ip, names.get(ip, ""))
+        self.set_peers(ips)
+
+    def _dispatch(self, message: ChatMessage) -> None:
         if self.on_message is not None:
             try:
                 self.on_message(message)
             except Exception as exc:  # noqa: BLE001 - сбой обработчика не должен ломать чат
                 log("Чат", f"Ошибка в on_message: {type(exc).__name__}: {exc}")
-
         if self.queue_messages:
             self.inbox.put(message)
+        log(f"Чат<-{message.peer_label}", f"{message.origin_ip}: {message.text}")
 
-        log(f"Чат<-{self.peer_label}", f"{addr[0]}: {text}")
+    def _relay(
+        self,
+        text: str,
+        mid: str,
+        origin_ip: str,
+        origin_name: str,
+        skip: set[str],
+    ) -> None:
+        targets = [
+            ip for ip in self.peer_ips() if ip not in skip and ip != self.local_ip
+        ]
+        if not targets:
+            return
+        self._send_text(
+            text,
+            targets,
+            mid=mid,
+            origin_ip=origin_ip,
+            origin_name=origin_name,
+            relayed=True,
+        )
 
     def _send_ack(self, msg_id: str, addr) -> None:
         try:
@@ -909,6 +1473,9 @@ def start_chat(config: ChatConfig) -> ReliableChat:
 
         with start_chat(ChatConfig(peer_ip="10.0.0.1")) as chat:
             chat.send("привет")
+
+    Для группы достаточно перечислить адреса в ``peers`` (или добавлять их
+    на ходу через :meth:`ReliableChat.add_peer`) — ``send`` уйдёт всем.
 
     Raises:
         PortInUseError: если порт чата уже занят.
@@ -935,6 +1502,15 @@ def start_chat(config: ChatConfig) -> ReliableChat:
         config.max_message,
         on_message=config.on_message,
         queue_messages=config.queue_messages,
+        peers=config.peer_list(),
+        local_ip=config.local_ip,
+        local_name=config.local_name,
+        group=config.group,
+        is_hub=config.is_hub,
+        relay=config.relay,
+        max_peers=config.max_peers,
+        keepalive=config.keepalive,
+        on_peer_event=config.on_peer_event,
     )
     chat.start(console=config.console)
     return chat
@@ -963,25 +1539,35 @@ def resolve_token(config: ClientConfig, ask: bool = True) -> str:
     return input("Токен: ").strip()
 
 
-def _chat_config(config: TunnelConfig, peer_label: str) -> ChatConfig:
+def _chat_config(
+    config: TunnelConfig, peer_label: str, is_hub: bool = False
+) -> ChatConfig:
     return ChatConfig(
         chat_port=config.chat_port,
         peer_ip=config.peer_ip,
+        peers=list(config.chat_peers),
         peer_label=peer_label,
         reliable=config.reliable,
         ack_timeout=config.ack_timeout,
         ack_retries=config.ack_retries,
         max_message=config.max_message,
         console=config.console,
+        group=config.group,
+        is_hub=is_hub,
+        relay=config.relay,
+        local_ip=config.virtual_ip,
+        local_name=config.node_name,
+        max_peers=config.max_peers,
+        keepalive=config.keepalive,
     )
 
 
-def _bind_listener(port: int) -> socket.socket:
+def _bind_listener(port: int, backlog: int = DEFAULT_MAX_PEERS) -> socket.socket:
     listen_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listen_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         listen_sock.bind(("127.0.0.1", port))
-        listen_sock.listen(5)
+        listen_sock.listen(max(5, backlog))
     except OSError as exc:
         listen_sock.close()
         hint = (
@@ -998,16 +1584,31 @@ def _bind_listener(port: int) -> socket.socket:
 
 
 def _accept_loop(listen_sock: socket.socket, tap: TapDevice, mtu: int) -> None:
+    """Принимает несколько tailcat-подключений и связывает их с одним TUN.
+
+    Один поток читает TUN и раздаёт кадры по подключениям через
+    :class:`TunRouter` — иначе несколько читателей спорили бы за адаптер.
+    """
+    router = TunRouter(tap, mtu)
+    threading.Thread(target=tap_to_peers, args=(router,), daemon=True).start()
     while not stop_event.is_set():
         try:
             conn, _addr = listen_sock.accept()
         except OSError:
             break
-        log("Сервер", f"Tailcat подключился к порту {listen_sock.getsockname()[1]}")
+        log(
+            "Сервер",
+            f"Tailcat подключился к порту {listen_sock.getsockname()[1]} "
+            f"(участников туннеля: {router.count + 1})",
+        )
         reader = conn.makefile("rb")
         writer = conn.makefile("wb")
-        threading.Thread(target=pipe_to_tap, args=(reader, tap, mtu), daemon=True).start()
-        threading.Thread(target=tap_to_pipe, args=(tap, writer, mtu), daemon=True).start()
+        router.add(writer)
+        threading.Thread(
+            target=pipe_to_tap,
+            args=(reader, tap, mtu, router, writer),
+            daemon=True,
+        ).start()
 
 
 def list_keys() -> list[str]:
@@ -1126,7 +1727,7 @@ def run_server(config: TunnelConfig) -> None:
                 log("Сервер", "Токен постоянный — ключ сохранён, токен не изменится при перезапуске")
             else:
                 log("Сервер", "Токен одноразовый — при перезапуске сервера он изменится")
-            log("Сервер", "Ожидание подключения клиента...")
+            log("Сервер", "Ожидание подключения клиентов...")
 
             threading.Thread(
                 target=stderr_reader, args=(server.process.stderr,), daemon=True
@@ -1135,7 +1736,7 @@ def run_server(config: TunnelConfig) -> None:
                 target=_accept_loop, args=(listen_sock, tap, config.mtu), daemon=True
             ).start()
 
-            chat = start_chat(_chat_config(config, "Клиент"))
+            chat = start_chat(_chat_config(config, "Клиент", is_hub=True))
 
             try:
                 while not stop_event.is_set():
@@ -1213,7 +1814,7 @@ def run_client(config: ClientConfig) -> None:
 
         chat = None
         try:
-            chat = start_chat(_chat_config(config, "Сервер"))
+            chat = start_chat(_chat_config(config, "Сервер", is_hub=False))
             try:
                 while not stop_event.is_set():
                     if process.poll() is not None:
@@ -1310,6 +1911,47 @@ def add_common_args(parser: argparse.ArgumentParser) -> None:
         help="Максимальная длина сообщения в байтах (по умолчанию 900)",
     )
 
+    group_group = parser.add_argument_group("групповой чат")
+    group_group.add_argument(
+        "--chat-peer",
+        dest="chat_peers",
+        action="append",
+        default=[],
+        help="Добавить адрес собеседника в группу (можно повторять)",
+    )
+    group_group.add_argument(
+        "--name",
+        dest="node_name",
+        default="",
+        help="Отображаемое имя узла в группе (по умолчанию — IP-адрес)",
+    )
+    group_group.add_argument(
+        "--no-group",
+        dest="group",
+        action="store_false",
+        default=True,
+        help="Один собеседник (без кадров join/roster и повтора через хаб)",
+    )
+    group_group.add_argument(
+        "--no-relay",
+        dest="relay",
+        action="store_false",
+        default=None,
+        help="Хаб не повторяет сообщения участников (только fan-out)",
+    )
+    group_group.add_argument(
+        "--max-peers",
+        type=int,
+        default=DEFAULT_MAX_PEERS,
+        help=f"Максимум участников в группе (по умолчанию {DEFAULT_MAX_PEERS})",
+    )
+    group_group.add_argument(
+        "--keepalive",
+        type=float,
+        default=DEFAULT_KEEPALIVE,
+        help="Период повторных приветствий (сек, по умолчанию 20)",
+    )
+
 
 def add_key_args(parser: argparse.ArgumentParser) -> None:
     """Флаги постоянного токена (только для сервера)."""
@@ -1395,6 +2037,12 @@ def config_from_args(args: argparse.Namespace) -> TunnelConfig:
         ack_retries=args.ack_retries,
         max_message=args.max_message,
         console=True,
+        chat_peers=args.chat_peers,
+        group=args.group,
+        relay=args.relay,
+        node_name=args.node_name,
+        max_peers=args.max_peers,
+        keepalive=args.keepalive,
     )
     if args.mode == "server":
         return ServerConfig(
